@@ -1,0 +1,104 @@
+name: 同步原作者提交
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/sync-upstream.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'kiko923/media-parser' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 获取 fork 的完整历史
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: 核对原仓库身份并获取分支和标签
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_id=$(gh api repos/ucmao/media-parser --jq 'select(.private == false and .default_branch == "main") | .id')
+          if [[ "$source_id" != 1116092908 ]]; then
+            echo "::error::原仓库身份、可见性或默认分支已变化，暂停同步。"
+            exit 1
+          fi
+
+          git -c http.followRedirects=false fetch --no-tags --no-recurse-submodules \
+            https://github.com/ucmao/media-parser.git \
+            'refs/heads/*:refs/upstream/heads/*' \
+            'refs/tags/*:refs/upstream/tags/*'
+
+      - name: 归档上游历史并合并到 main
+        shell: bash
+        run: |
+          set -euo pipefail
+          tip=$(git rev-parse --verify 'refs/upstream/heads/main^{commit}')
+          previous=$(git rev-parse --verify 'refs/remotes/origin/upstream/main^{commit}')
+          if ! git merge-base --is-ancestor "$previous" "$tip"; then
+            echo "::error::上游 main 回退或改写了历史，需人工核对。"
+            exit 1
+          fi
+          if ! git cat-file -e "$tip:app.py" && ! git cat-file -e "$tip:src/parsers"; then
+            echo "::error::上游同时移除了入口和解析器目录，暂停同步。"
+            exit 1
+          fi
+          if ! git diff --quiet "$previous" "$tip" -- .github/workflows; then
+            echo "::error::上游变更了 GitHub Actions 工作流，需人工审核。"
+            exit 1
+          fi
+
+          # 分支只向前推进。上游重写其他分支或移动标签时，保留原引用并另存新版本。
+          updates=()
+          while read -r oid ref; do
+            name=${ref#refs/upstream/heads/}
+            destination="refs/heads/upstream/$name"
+            old=$(git rev-parse --verify --quiet "refs/remotes/origin/upstream/$name" || true)
+            if [[ -n "$old" ]] && ! git merge-base --is-ancestor "$old" "$oid"; then
+              destination="refs/heads/upstream-rewrites/$oid"
+            fi
+            if [[ "$oid" != "$old" ]]; then
+              updates+=("$oid:$destination")
+            fi
+          done < <(git for-each-ref --format='%(objectname) %(refname)' refs/upstream/heads/)
+
+          while read -r oid ref; do
+            name=${ref#refs/upstream/tags/}
+            destination="refs/tags/$name"
+            old=$(git rev-parse --verify --quiet "$destination" || true)
+            if [[ -n "$old" && "$oid" != "$old" ]]; then
+              destination="refs/tags/upstream-reissued/$oid"
+            fi
+            if [[ "$oid" != "$old" ]]; then
+              updates+=("$oid:$destination")
+            fi
+          done < <(git for-each-ref --format='%(objectname) %(refname)' refs/upstream/tags/)
+
+          # 先独立保存原始提交，fork 上的合并冲突不影响备份。
+          if (( ${#updates[@]} )); then
+            git push --atomic origin "${updates[@]}"
+          fi
+          if git merge-base --is-ancestor "$tip" HEAD; then
+            echo "main 已包含上游提交 $tip"
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --no-ff -m "同步 ucmao/media-parser 到 ${tip:0:12}" "$tip"
+          git push origin HEAD:refs/heads/main
